@@ -32,6 +32,15 @@ import android.content.pm.PackageManager;
 import androidx.core.app.ActivityCompat;
 import androidx.core.content.ContextCompat;
 import android.os.Build;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.Set;
+import java.io.ByteArrayOutputStream;
+import org.json.JSONObject;
+import android.graphics.Rect;
+import android.os.Handler;
+import android.os.Looper;
+import android.os.SystemClock;
 import android.widget.Toast;
 
 import android.util.Log;
@@ -122,6 +131,10 @@ public class MainActivity extends SDLActivity{
     protected void onResume() {
         super.onResume();
         applyImmersiveFullscreen();
+        // Si el permiso de almacenamiento llegó después de onCreate, carga ahora el archivo de controles.
+        if (!touchLayoutFileLoaded && overlayView != null && buttonGroup != null && hasStoragePermission()) {
+            if (importTouchLayoutFromFile()) restoreTouchLayout();
+        }
     }
 
     @Override
@@ -977,12 +990,11 @@ public class MainActivity extends SDLActivity{
     private float leftStickFixedY = Float.NaN;
     private float rightStickStartX;
     private float rightStickStartY;
-    private FrameLayout touchEditorLayer;
-    private Button touchEditorButton;
-    private boolean touchEditorEnabled = false;
-    private View editorSelectedView;
-    private float editorDownX, editorDownY, editorViewStartX, editorViewStartY;
-    private boolean editorDragged;
+    private FrameLayout touchLeftArea, touchRightArea;
+    private Button editControlsButton;
+    private boolean controlEditMode = false;
+    private final ArrayList<View> editableControls = new ArrayList<>();
+    private final ArrayList<String> editableControlNames = new ArrayList<>();
 
     // Function to set up the controller overlay (inflate layout and initialize buttons)
     private void setupControllerOverlay() {
@@ -1036,130 +1048,206 @@ public class MainActivity extends SDLActivity{
 
         FrameLayout leftScreenArea = overlayView.findViewById(R.id.left_screen_area);
         FrameLayout rightScreenArea = overlayView.findViewById(R.id.right_screen_area);
+        touchLeftArea = leftScreenArea;
+        touchRightArea = rightScreenArea;
 
-        // Set OnTouchListeners for the Xbox controller buttons
-        addTouchListener(buttonA, ControllerButtons.BUTTON_A); // SDL Button 0 (A)
-        addTouchListener(buttonB, ControllerButtons.BUTTON_B); // SDL Button 1 (B)
-        addTouchListener(buttonX, ControllerButtons.BUTTON_X); // SDL Button 2 (X)
-        addTouchListener(buttonY, ControllerButtons.BUTTON_Y); // SDL Button 3 (Y)
-
-        setupCButtons(buttonDpadUp, ControllerButtons.BUTTON_DPAD_UP);
-        setupCButtons(buttonDpadDown, ControllerButtons.BUTTON_DPAD_DOWN);
-        setupCButtons(buttonDpadLeft, ControllerButtons.BUTTON_DPAD_LEFT);
-        setupCButtons(buttonDpadRight, ControllerButtons.BUTTON_DPAD_RIGHT);
-
-        // C-right arrows provide the right-stick directions as on the OoT Android build.
-        setupCRightButton(overlayView.findViewById(R.id.buttonCRightUp), 0, -1);
-        setupCRightButton(overlayView.findViewById(R.id.buttonCRightDown), 0, 1);
-        setupCRightButton(overlayView.findViewById(R.id.buttonCRightLeft), -1, 0);
-        setupCRightButton(overlayView.findViewById(R.id.buttonCRightRight), 1, 0);
-
-        addTouchListener(buttonLB, ControllerButtons.BUTTON_LB); // SDL Button 4 (LB)
-        addTouchListener(buttonRB, ControllerButtons.BUTTON_RB); // SDL Button 5 (RB)
-        addTouchListener(buttonZL, ControllerButtons.AXIS_LT);
-        addTouchListener(buttonZR, ControllerButtons.AXIS_RT);
-
-        addTouchListener(buttonStart, ControllerButtons.BUTTON_START); // SDL Button 7 (Start)
-        // Send touch Back directly to the menu. ImGui may be polling a physical
-        // controller instead of the touch overlay's virtual SDL controller.
-        buttonBack.setOnTouchListener((v, event) -> {
-            if (event.getAction() == MotionEvent.ACTION_DOWN) {
-                nativeGamepadBackPressed();
-            }
-            return true;
-        });
-
+        installButtonTouchListeners();
 
         setupFloatingJoystick(leftScreenArea);
         setupLookAround(rightScreenArea);
 
         setupToggleButton(buttonToggle,buttonGroup);
         setupTouchLayoutEditor();
+        importTouchLayoutFromFile();
         restoreTouchLayout();
+        overlayView.post(() -> {
+            restoreTouchLayout();
+            ensureFixedJoystickVisible();
+            if (hasStoragePermission() && !getTouchLayoutFile().exists()) exportTouchLayoutToFile();
+        });
         ensureFixedJoystickVisible();
         applyTouchLeftStickMode();
         applyTouchControlsVisibility();
 
     }
 
-    // On-screen touch layout editor. Drag a control to reposition it; tap it in
-    // edit mode to adjust its size and opacity. All values persist across launches.
+    // ===== Editor de controles táctiles (misma edición que la versión de Ocarina) =====
+    // Botón ✎: activa el modo edición. Arrastra un control para moverlo; tócalo para ajustar
+    // tamaño y opacidad. Mantén pulsado ✎ para restablecer. Pulsa ✓ para guardar.
+    private final Map<View, float[]> touchDefaults = new HashMap<>();
+
+    private void captureTouchDefaults(ViewGroup parent) {
+        if (parent == null) return;
+        for (int i = 0; i < parent.getChildCount(); i++) {
+            View c = parent.getChildAt(i);
+            if (c.getId() != View.NO_ID) {
+                touchDefaults.put(c, new float[] { c.getTranslationX(), c.getTranslationY(), c.getScaleX(), c.getAlpha() });
+            }
+            if (c instanceof ViewGroup && c != leftJoystick) captureTouchDefaults((ViewGroup) c);
+        }
+    }
+
     private void setupTouchLayoutEditor() {
         if (!(overlayView instanceof ViewGroup)) return;
-        ViewGroup root = (ViewGroup) overlayView;
-        disableTouchControlClipping(root);
-        touchEditorLayer = new FrameLayout(this);
-        touchEditorLayer.setBackgroundColor(Color.TRANSPARENT);
-        touchEditorLayer.setVisibility(View.GONE);
-        root.addView(touchEditorLayer, new android.view.ViewGroup.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
-        touchEditorLayer.setOnTouchListener((v, event) -> handleTouchEditorEvent(event));
-
-        touchEditorButton = new Button(this);
-        touchEditorButton.setText("✎");
-        touchEditorButton.setTextSize(18);
-        touchEditorButton.setTextColor(Color.WHITE);
-        touchEditorButton.setPadding(0, 0, 0, 0);
-        GradientDrawable bg = new GradientDrawable();
-        bg.setShape(GradientDrawable.OVAL);
-        bg.setColor(Color.argb(190, 35, 35, 35));
-        bg.setStroke(dpToPixels(1), Color.WHITE);
-        touchEditorButton.setBackground(bg);
-        androidx.constraintlayout.widget.ConstraintLayout.LayoutParams pencilParams =
-                new androidx.constraintlayout.widget.ConstraintLayout.LayoutParams(dpToPixels(42), dpToPixels(42));
-        pencilParams.topToTop = androidx.constraintlayout.widget.ConstraintLayout.LayoutParams.PARENT_ID;
-        pencilParams.endToEnd = androidx.constraintlayout.widget.ConstraintLayout.LayoutParams.PARENT_ID;
-        pencilParams.setMargins(0, dpToPixels(12), dpToPixels(12), 0);
-        root.addView(touchEditorButton, pencilParams);
-        touchEditorButton.setOnClickListener(v -> setTouchEditorEnabled(!touchEditorEnabled));
-    }
-
-    private void setTouchEditorEnabled(boolean enabled) {
-        touchEditorEnabled = enabled;
-        if (touchEditorLayer != null) touchEditorLayer.setVisibility(enabled ? View.VISIBLE : View.GONE);
-        if (touchEditorButton != null) {
-            touchEditorButton.setText(enabled ? "✓" : "✎");
-            touchEditorButton.setContentDescription(enabled ? "Cerrar editor de controles" : "Editar controles táctiles");
+        disableTouchControlClipping(overlayView);
+        captureTouchDefaults(buttonGroup);
+        int[] ids = { R.id.left_joystick, R.id.buttonLB, R.id.buttonRB, R.id.buttonZL, R.id.buttonZR,
+                R.id.buttonDpadUp, R.id.buttonDpadDown, R.id.buttonDpadLeft, R.id.buttonDpadRight,
+                R.id.buttonA, R.id.buttonB, R.id.buttonX, R.id.buttonY,
+                R.id.buttonStart, R.id.buttonBack,
+                R.id.buttonCRightUp, R.id.buttonCRightDown, R.id.buttonCRightLeft, R.id.buttonCRightRight };
+        String[] names = { "Joystick izquierdo", "L", "R", "ZL", "ZR",
+                "Cruceta (D-pad)", "Cruceta (D-pad)", "Cruceta (D-pad)", "Cruceta (D-pad)",
+                "A", "B", "X", "Y", "Start", "Back",
+                "C arriba", "C abajo", "C izquierda", "C derecha" };
+        editableControls.clear();
+        editableControlNames.clear();
+        for (int i = 0; i < ids.length; i++) {
+            View v = overlayView.findViewById(ids[i]);
+            if (v != null) { editableControls.add(v); editableControlNames.add(names[i]); }
         }
-        editorSelectedView = null;
+        editControlsButton = overlayView.findViewById(R.id.buttonEditControls);
+        if (editControlsButton == null) return;
+        editControlsButton.setOnClickListener(v -> setControlEditMode(!controlEditMode));
+        editControlsButton.setOnLongClickListener(v -> {
+            new AlertDialog.Builder(this).setTitle("Controles táctiles")
+                    .setMessage("Restablecerá la posición, tamaño y opacidad de todos los controles.")
+                    .setNegativeButton("Cancelar", null)
+                    .setPositiveButton("Restablecer", (d, w) -> resetTouchLayout()).show();
+            return true;
+        });
     }
 
-    private boolean handleTouchEditorEvent(MotionEvent event) {
-        switch (event.getActionMasked()) {
-            case MotionEvent.ACTION_DOWN:
-                editorSelectedView = findEditableControlAt(event.getX(), event.getY());
-                if (editorSelectedView == null) return true;
-                editorDownX = event.getX();
-                editorDownY = event.getY();
-                editorViewStartX = editorSelectedView.getTranslationX();
-                editorViewStartY = editorSelectedView.getTranslationY();
-                editorDragged = false;
-                return true;
-            case MotionEvent.ACTION_MOVE:
-                if (editorSelectedView != null) {
-                    float dx = event.getX() - editorDownX;
-                    float dy = event.getY() - editorDownY;
-                    if (Math.abs(dx) + Math.abs(dy) > dpToPixels(4)) editorDragged = true;
-                    if (editorDragged) {
-                        // Translation is layout independent, so it survives relayouts/restarts.
-                        editorSelectedView.setTranslationX(editorViewStartX + event.getX() - editorDownX);
-                        editorSelectedView.setTranslationY(editorViewStartY + event.getY() - editorDownY);
+    private void setControlEditMode(boolean enabled) {
+        controlEditMode = enabled;
+        editControlsButton.setText(enabled ? "✓" : "✎");
+        editControlsButton.setContentDescription(enabled ? "Guardar controles" : "Editar controles");
+        if (enabled) {
+            // Suelta cualquier dedo/botón activo y oculta las zonas de joystick y cámara.
+            resetLeftStick();
+            resetRightTouch();
+            for (Integer id : new ArrayList<>(slidingActiveButtons.keySet())) releaseSlidingPointer(id);
+            slidingOwnedPointers.clear();
+            if (touchLeftArea != null) touchLeftArea.setVisibility(View.GONE);
+            if (touchRightArea != null) touchRightArea.setVisibility(View.GONE);
+            for (int i = 0; i < editableControls.size(); i++) installEditorTouch(editableControls.get(i), i);
+            Toast.makeText(this, "Arrastra los controles. Toca uno para ajustar tamaño y opacidad.", Toast.LENGTH_LONG).show();
+        } else {
+            for (View c : editableControls) saveTouchControls(c);
+            installButtonTouchListeners();
+            if (leftJoystick != null) leftJoystick.setOnTouchListener(null);
+            if (touchLeftArea != null) touchLeftArea.setVisibility(View.VISIBLE);
+            if (touchRightArea != null) touchRightArea.setVisibility(View.VISIBLE);
+            ensureFixedJoystickVisible();
+            exportTouchLayoutToFile();
+            Toast.makeText(this, "Distribución guardada (" + getTouchLayoutFile().getName() + ")", Toast.LENGTH_SHORT).show();
+        }
+    }
+
+    private void resetTouchLayout() {
+        SharedPreferences.Editor ed = preferences.edit();
+        for (View c : editableControls) {
+            for (View m : getControlTransformViews(c)) {
+                ed.remove(touchControlPreferenceKey(m, "tx")).remove(touchControlPreferenceKey(m, "ty"))
+                  .remove(touchControlPreferenceKey(m, "scale")).remove(touchControlPreferenceKey(m, "alpha"));
+                float[] d = touchDefaults.get(m);
+                if (d != null) {
+                    m.setTranslationX(d[0]); m.setTranslationY(d[1]);
+                    setTouchControlScale(m, d[2]); m.setAlpha(d[3]);
+                }
+            }
+        }
+        ed.apply();
+        exportTouchLayoutToFile();
+    }
+
+    // La cruceta (imagen + 4 botones) se mueve, escala y atenúa como un solo control.
+    private boolean isDpadMember(View v) {
+        int id = v.getId();
+        return id == R.id.buttonDpadUp || id == R.id.buttonDpadDown
+                || id == R.id.buttonDpadLeft || id == R.id.buttonDpadRight;
+    }
+
+    private List<View> getControlTransformViews(View control) {
+        if (isDpadMember(control)) {
+            ArrayList<View> group = new ArrayList<>();
+            View cross = overlayView.findViewById(R.id.imageView);
+            if (cross != null) group.add(cross);
+            group.add(buttonDpadUp); group.add(buttonDpadDown);
+            group.add(buttonDpadLeft); group.add(buttonDpadRight);
+            return group;
+        }
+        ArrayList<View> single = new ArrayList<>();
+        single.add(control);
+        return single;
+    }
+
+    private void saveTouchControls(View control) {
+        for (View m : getControlTransformViews(control)) saveTouchControl(m);
+    }
+
+    private void installEditorTouch(View v, int index) {
+        v.setOnTouchListener(new View.OnTouchListener() {
+            float downRawX, downRawY, lastRawX, lastRawY;
+            boolean moved;
+            @Override public boolean onTouch(View view, MotionEvent e) {
+                switch (e.getActionMasked()) {
+                    case MotionEvent.ACTION_DOWN:
+                        downRawX = e.getRawX(); downRawY = e.getRawY();
+                        lastRawX = downRawX; lastRawY = downRawY; moved = false;
+                        return true;
+                    case MotionEvent.ACTION_MOVE: {
+                        float dx = e.getRawX() - downRawX, dy = e.getRawY() - downRawY;
+                        if (Math.abs(dx) + Math.abs(dy) > dpToPixels(4)) moved = true;
+                        float stepX = e.getRawX() - lastRawX, stepY = e.getRawY() - lastRawY;
+                        for (View m : getControlTransformViews(view)) {
+                            m.setTranslationX(m.getTranslationX() + stepX);
+                            m.setTranslationY(m.getTranslationY() + stepY);
+                        }
+                        lastRawX = e.getRawX(); lastRawY = e.getRawY();
+                        return true;
                     }
+                    case MotionEvent.ACTION_UP:
+                        if (!moved) showControlAdjustDialog(view, index);
+                        saveTouchControls(view);
+                        exportTouchLayoutToFile();
+                        return true;
                 }
                 return true;
-            case MotionEvent.ACTION_UP:
-                if (editorSelectedView != null) {
-                    if (editorDragged) saveTouchControl(editorSelectedView);
-                    else showTouchControlProperties(editorSelectedView);
-                }
-                editorSelectedView = null;
-                return true;
-            case MotionEvent.ACTION_CANCEL:
-                editorSelectedView = null;
-                return true;
-            default:
-                return true;
-        }
+            }
+        });
+    }
+
+    private void showControlAdjustDialog(View control, int index) {
+        LinearLayout layout = new LinearLayout(this);
+        layout.setOrientation(LinearLayout.VERTICAL);
+        layout.setPadding(32, 12, 32, 4);
+        TextView sizeLabel = new TextView(this); TextView alphaLabel = new TextView(this);
+        SeekBar size = new SeekBar(this); size.setMax(150);
+        SeekBar alpha = new SeekBar(this); alpha.setMax(100);
+        size.setProgress(Math.max(0, Math.min(150, Math.round((control.getScaleX() - 0.5f) * 100))));
+        alpha.setProgress(Math.round(control.getAlpha() * 100));
+        sizeLabel.setText("Tamaño: " + Math.round(control.getScaleX() * 100) + "%");
+        alphaLabel.setText("Opacidad: " + Math.round(control.getAlpha() * 100) + "%");
+        size.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+            public void onProgressChanged(SeekBar b, int p, boolean u) {
+                float sc = 0.5f + p / 100f;
+                for (View m : getControlTransformViews(control)) setTouchControlScale(m, sc);
+                sizeLabel.setText("Tamaño: " + Math.round(sc * 100) + "%");
+            }
+            public void onStartTrackingTouch(SeekBar b) {} public void onStopTrackingTouch(SeekBar b) {}
+        });
+        alpha.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+            public void onProgressChanged(SeekBar b, int p, boolean u) {
+                float a = Math.max(0.1f, p / 100f);
+                for (View m : getControlTransformViews(control)) m.setAlpha(a);
+                alphaLabel.setText("Opacidad: " + p + "%");
+            }
+            public void onStartTrackingTouch(SeekBar b) {} public void onStopTrackingTouch(SeekBar b) {}
+        });
+        layout.addView(sizeLabel); layout.addView(size); layout.addView(alphaLabel); layout.addView(alpha);
+        new AlertDialog.Builder(this).setTitle(editableControlNames.get(index)).setView(layout)
+                .setPositiveButton("Aceptar", (d, w) -> { saveTouchControls(control); exportTouchLayoutToFile(); }).show();
     }
 
     private void disableTouchControlClipping(View view) {
@@ -1171,48 +1259,17 @@ public class MainActivity extends SDLActivity{
         }
     }
 
-    private float[] getViewOriginInOverlay(View view) {
-        int[] viewLocation = new int[2];
-        int[] overlayLocation = new int[2];
-        view.getLocationOnScreen(viewLocation);
-        overlayView.getLocationOnScreen(overlayLocation);
-        return new float[] { viewLocation[0] - overlayLocation[0], viewLocation[1] - overlayLocation[1] };
+    private String touchKey(String name, String suffix) {
+        return "touchEditor_" + name + "_" + suffix;
     }
 
-    private View findEditableControlAt(float x, float y) {
-        return findEditableChild(buttonGroup, x, y);
-    }
-
-    private View findEditableChild(ViewGroup parent, float x, float y) {
-        if (parent == null) return null;
-        int[] overlayLoc = new int[2];
-        overlayView.getLocationOnScreen(overlayLoc);
-        for (int i = parent.getChildCount() - 1; i >= 0; i--) {
-            View child = parent.getChildAt(i);
-            if (child.getVisibility() != View.VISIBLE || child.getId() == View.NO_ID) continue;
-            int id = child.getId();
-            if (id == R.id.left_screen_area || id == R.id.right_screen_area) continue;
-            if (id == R.id.left_joystick_knob) continue;
-            float[] origin = getViewOriginInOverlay(child);
-            float left = origin[0], top = origin[1];
-            float right = left + child.getWidth() * child.getScaleX();
-            float bottom = top + child.getHeight() * child.getScaleY();
-            if (x < left || x > right || y < top || y > bottom) continue;
-            if (child instanceof ViewGroup && id != R.id.left_joystick) {
-                View nested = findEditableChild((ViewGroup) child, x, y);
-                if (nested != null) return nested;
-                continue;
-            }
-            return child;
-        }
-        return null;
+    private String touchControlName(View view) {
+        try { return getResources().getResourceEntryName(view.getId()); }
+        catch (Exception e) { return "control_" + view.getId(); }
     }
 
     private String touchControlPreferenceKey(View view, String suffix) {
-        String name;
-        try { name = getResources().getResourceEntryName(view.getId()); }
-        catch (Exception e) { name = "control_" + view.getId(); }
-        return "touchEditor_" + name + "_" + suffix;
+        return touchKey(touchControlName(view), suffix);
     }
 
     private void saveTouchControl(View view) {
@@ -1239,65 +1296,90 @@ public class MainActivity extends SDLActivity{
                 String yKey = touchControlPreferenceKey(child, "ty");
                 if (preferences.contains(xKey)) child.setTranslationX(preferences.getFloat(xKey, child.getTranslationX()));
                 if (preferences.contains(yKey)) child.setTranslationY(preferences.getFloat(yKey, child.getTranslationY()));
-                float scale = preferences.getFloat(touchControlPreferenceKey(child, "scale"), 1.0f);
-                setTouchControlScale(child, scale);
-                child.setAlpha(preferences.getFloat(touchControlPreferenceKey(child, "alpha"), child.getAlpha()));
+                String sKey = touchControlPreferenceKey(child, "scale");
+                if (preferences.contains(sKey)) setTouchControlScale(child, preferences.getFloat(sKey, 1.0f));
+                String aKey = touchControlPreferenceKey(child, "alpha");
+                if (preferences.contains(aKey)) child.setAlpha(preferences.getFloat(aKey, child.getAlpha()));
             }
             if (child instanceof ViewGroup && child != leftJoystick) restoreTouchLayoutRecursive((ViewGroup) child);
         }
     }
 
-    private void showTouchControlProperties(View view) {
-        LinearLayout panel = new LinearLayout(this);
-        panel.setOrientation(LinearLayout.VERTICAL);
-        panel.setPadding(dpToPixels(20), dpToPixels(8), dpToPixels(20), dpToPixels(8));
-        TextView sizeLabel = new TextView(this);
-        sizeLabel.setText("Tamaño");
-        SeekBar size = new SeekBar(this);
-        size.setMax(150);
-        size.setProgress(Math.max(0, Math.min(150, Math.round((view.getScaleX() - 0.5f) * 150))));
-        TextView opacityLabel = new TextView(this);
-        opacityLabel.setText("Opacidad");
-        SeekBar opacity = new SeekBar(this);
-        opacity.setMax(100);
-        opacity.setProgress(Math.round(view.getAlpha() * 100));
-        panel.addView(sizeLabel);
-        panel.addView(size);
-        panel.addView(opacityLabel);
-        panel.addView(opacity);
-        final float originalScale = view.getScaleX();
-        final float originalAlpha = view.getAlpha();
-        final boolean[] saved = { false };
-        AlertDialog dialog = new AlertDialog.Builder(this)
-                .setTitle("Personalizar control")
-                .setView(panel)
-                .setPositiveButton("Guardar", (d, w) -> { saved[0] = true; saveTouchControl(view); })
-                .setNegativeButton("Cancelar", null)
-                .create();
-        dialog.setOnCancelListener(d -> {
-            setTouchControlScale(view, originalScale);
-            view.setAlpha(originalAlpha);
-        });
-        dialog.setOnDismissListener(d -> {
-            if (!saved[0]) {
-                setTouchControlScale(view, originalScale);
-                view.setAlpha(originalAlpha);
+    // ===== Persistencia en <carpeta 2S2H>/touch_controls.json =====
+    // SharedPreferences se borra al desinstalar la app; la carpeta 2S2H no. Copia el archivo de
+    // vuelta a esa carpeta y la distribución (posición, tamaño y opacidad) se restaura sola.
+    private static final String TOUCH_LAYOUT_FILE = "touch_controls.json";
+    private boolean touchLayoutFileLoaded = false;
+
+    private File getTouchLayoutFile() {
+        return new File(getTargetRootFolder(), TOUCH_LAYOUT_FILE);
+    }
+
+    private ArrayList<View> getAllEditableMembers() {
+        ArrayList<View> all = new ArrayList<>();
+        for (View c : editableControls) for (View m : getControlTransformViews(c)) if (!all.contains(m)) all.add(m);
+        return all;
+    }
+
+    /** Lee el archivo (si existe) y lo vuelca en SharedPreferences. Devuelve true si cargó algo. */
+    private boolean importTouchLayoutFromFile() {
+        try {
+            if (!hasStoragePermission()) return false;
+            File f = getTouchLayoutFile();
+            if (!f.isFile()) return false;
+            ByteArrayOutputStream bos = new ByteArrayOutputStream();
+            try (InputStream in = new FileInputStream(f)) {
+                byte[] buf = new byte[8192]; int n;
+                while ((n = in.read(buf)) != -1) bos.write(buf, 0, n);
             }
-        });
-        size.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
-            public void onProgressChanged(SeekBar bar, int progress, boolean fromUser) {
-                float scale = 0.5f + progress / 150.0f;
-                setTouchControlScale(view, scale);
+            JSONObject controls = new JSONObject(bos.toString("UTF-8")).optJSONObject("controls");
+            if (controls == null) return false;
+            SharedPreferences.Editor ed = preferences.edit();
+            java.util.Iterator<String> it = controls.keys();
+            while (it.hasNext()) {
+                String name = it.next();
+                JSONObject c = controls.getJSONObject(name);
+                ed.putFloat(touchKey(name, "tx"), (float) c.getDouble("x"));
+                ed.putFloat(touchKey(name, "ty"), (float) c.getDouble("y"));
+                ed.putFloat(touchKey(name, "scale"), (float) c.getDouble("scale"));
+                ed.putFloat(touchKey(name, "alpha"), (float) c.getDouble("opacity"));
             }
-            public void onStartTrackingTouch(SeekBar bar) {}
-            public void onStopTrackingTouch(SeekBar bar) {}
-        });
-        opacity.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
-            public void onProgressChanged(SeekBar bar, int progress, boolean fromUser) { view.setAlpha(Math.max(0.1f, progress / 100.0f)); }
-            public void onStartTrackingTouch(SeekBar bar) {}
-            public void onStopTrackingTouch(SeekBar bar) {}
-        });
-        dialog.show();
+            ed.apply();
+            touchLayoutFileLoaded = true;
+            Log.i("2S2H", "Touch layout loaded from " + f.getAbsolutePath());
+            return true;
+        } catch (Exception e) {
+            Log.w("2S2H", "Could not load touch layout file", e);
+            return false;
+        }
+    }
+
+    /** Escribe la distribución actual en el archivo. */
+    private void exportTouchLayoutToFile() {
+        try {
+            if (!hasStoragePermission() || overlayView == null) return;
+            File f = getTouchLayoutFile();
+            File dir = f.getParentFile();
+            if (dir != null && !dir.exists()) dir.mkdirs();
+            JSONObject controls = new JSONObject();
+            for (View m : getAllEditableMembers()) {
+                JSONObject c = new JSONObject();
+                c.put("x", m.getTranslationX());
+                c.put("y", m.getTranslationY());
+                c.put("scale", m.getScaleX());
+                c.put("opacity", m.getAlpha());
+                controls.put(touchControlName(m), c);
+            }
+            JSONObject root = new JSONObject();
+            root.put("version", 1);
+            root.put("controls", controls);
+            try (OutputStream out = new FileOutputStream(f)) {
+                out.write(root.toString(2).getBytes("UTF-8"));
+            }
+            touchLayoutFileLoaded = true;
+        } catch (Exception e) {
+            Log.w("2S2H", "Could not write touch layout file", e);
+        }
     }
 
     public void setTouchControlsDisabledFromNative(boolean disabled) {
@@ -1451,81 +1533,230 @@ public class MainActivity extends SDLActivity{
         });
     }
 
-    // Function to set a touch listener for each button
-    private void addTouchListener(Button button, int buttonNum) {
-        button.setOnTouchListener(new View.OnTouchListener() {
-            @Override
-            public boolean onTouch(View v, MotionEvent event) {
-                switch (event.getAction()) {
-                    case MotionEvent.ACTION_DOWN:
-                        setButton(buttonNum, true);
-                        setTouchButtonPressed(button, true);
-                        return true;
-                    case MotionEvent.ACTION_UP:
-                        setButton(buttonNum, false);
-                        setTouchButtonPressed(button, false);
-                        return true;
-                    case MotionEvent.ACTION_CANCEL:
-                        setButton(buttonNum, false);
-                        setTouchButtonPressed(button, false);
-                        return true;
-                }
-                return false;
-            }
-        });
+    // ===== Botones con deslizamiento (igual que Mupen64Plus-AE) =====
+    // Cada dedo se prueba contra TODOS los botones en cada movimiento, sin importar dónde empezó.
+    private final Map<Integer, View> slidingActiveButtons = new HashMap<>();
+    private final Map<View, Integer> slidingButtonPressCounts = new HashMap<>();
+    // Dedos que empezaron sobre un botón. Siguen siendo del botón aunque pasen por un hueco.
+    private final Set<Integer> slidingOwnedPointers = new HashSet<>();
+
+    // Tiempo mínimo que un botón se mantiene pulsado hacia el juego. El juego lee el control
+    // ~20 veces por segundo; un toque más corto que eso puede perderse y no equipar el objeto.
+    private static final long MIN_BUTTON_HOLD_MS = 90;
+    private final Handler touchHandler = new Handler(Looper.getMainLooper());
+    private final Map<Integer, Long> sdlButtonDownTime = new HashMap<>();
+    private final Map<Integer, Runnable> sdlPendingRelease = new HashMap<>();
+
+    private void sdlButtonDown(int button) {
+        Runnable pending = sdlPendingRelease.remove(button);
+        if (pending != null) touchHandler.removeCallbacks(pending);
+        sdlButtonDownTime.put(button, SystemClock.uptimeMillis());
+        setButton(button, true);
     }
 
-    // Hold-to-press C-right arrows: map them to the virtual right analog stick.
-    private void setupCRightButton(View button, final int directionX, final int directionY) {
-        if (button == null) return;
-        button.setOnTouchListener((v, event) -> {
-            switch (event.getActionMasked()) {
-                case MotionEvent.ACTION_DOWN:
-                case MotionEvent.ACTION_POINTER_DOWN:
-                    if (directionX != 0) {
-                        setAxis(ControllerButtons.AXIS_RX,
-                                (short) (directionX * Short.MAX_VALUE));
-                    }
-                    if (directionY != 0) {
-                        setAxis(ControllerButtons.AXIS_RY,
-                                (short) (directionY * Short.MAX_VALUE));
-                    }
-                    v.setPressed(true);
-                    return true;
-                case MotionEvent.ACTION_UP:
-                case MotionEvent.ACTION_POINTER_UP:
-                case MotionEvent.ACTION_CANCEL:
-                    if (directionX != 0) setAxis(ControllerButtons.AXIS_RX, (short) 0);
-                    if (directionY != 0) setAxis(ControllerButtons.AXIS_RY, (short) 0);
-                    v.setPressed(false);
-                    return true;
-                default:
-                    return true;
-            }
-        });
+    private void sdlButtonUp(int button) {
+        Long t = sdlButtonDownTime.get(button);
+        long elapsed = t == null ? MIN_BUTTON_HOLD_MS : SystemClock.uptimeMillis() - t;
+        if (elapsed >= MIN_BUTTON_HOLD_MS) {
+            sdlButtonDownTime.remove(button);
+            setButton(button, false);
+            return;
+        }
+        if (sdlPendingRelease.containsKey(button)) return;
+        Runnable r = () -> {
+            sdlPendingRelease.remove(button);
+            sdlButtonDownTime.remove(button);
+            setButton(button, false);
+        };
+        sdlPendingRelease.put(button, r);
+        touchHandler.postDelayed(r, MIN_BUTTON_HOLD_MS - elapsed);
     }
 
-    private void setupCButtons(Button button, int buttonNum) {
-        button.setOnTouchListener(new View.OnTouchListener() {
-            @Override
-            public boolean onTouch(View v, MotionEvent event) {
-                switch (event.getAction()) {
-                    case MotionEvent.ACTION_DOWN:
-                        setButton(buttonNum, true);
-                        setTouchButtonPressed(button, true);
-                        return true;
-                    case MotionEvent.ACTION_UP:
-                        setButton(buttonNum, false);
-                        setTouchButtonPressed(button, false);
-                        return true;
-                    case MotionEvent.ACTION_CANCEL:
-                        setButton(buttonNum, false);
-                        setTouchButtonPressed(button, false);
-                        return true;
-                }
-                return false;
+    private float rawPointerX(MotionEvent e, int i, View v) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) return e.getRawX(i);
+        return e.getRawX() + (e.getX(i) - e.getX(0)) * v.getScaleX();
+    }
+
+    private float rawPointerY(MotionEvent e, int i, View v) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) return e.getRawY(i);
+        return e.getRawY() + (e.getY(i) - e.getY(0)) * v.getScaleY();
+    }
+
+    // Dedos que caen en zonas vacías o en la cámara también activan los botones al pasar encima.
+    private void routeEmptyAreaTouch(View source, MotionEvent event, int skipPointerId) {
+        if (controlEditMode) return;
+        int action = event.getActionMasked();
+        int ai = event.getActionIndex();
+        switch (action) {
+            case MotionEvent.ACTION_DOWN:
+            case MotionEvent.ACTION_POINTER_DOWN: {
+                int id = event.getPointerId(ai);
+                if (id != skipPointerId) updateSlidingPointer(id, rawPointerX(event, ai, source), rawPointerY(event, ai, source));
+                break;
             }
-        });
+            case MotionEvent.ACTION_MOVE:
+                for (int i = 0; i < event.getPointerCount(); i++) {
+                    int id = event.getPointerId(i);
+                    if (id == skipPointerId || slidingOwnedPointers.contains(id)) continue;
+                    updateSlidingPointer(id, rawPointerX(event, i, source), rawPointerY(event, i, source));
+                }
+                break;
+            case MotionEvent.ACTION_UP:
+            case MotionEvent.ACTION_POINTER_UP:
+                releaseSlidingPointer(event.getPointerId(ai));
+                break;
+            case MotionEvent.ACTION_CANCEL:
+                for (int i = 0; i < event.getPointerCount(); i++) releaseSlidingPointer(event.getPointerId(i));
+                break;
+        }
+    }
+
+    private boolean handleSlidingButtonTouch(View source, MotionEvent event) {
+        // Evita que un ancestro robe el flujo de toques de este control.
+        if (source.getParent() instanceof ViewGroup) {
+            ((ViewGroup) source.getParent()).requestDisallowInterceptTouchEvent(true);
+        }
+        int action = event.getActionMasked();
+        int actionIndex = event.getActionIndex();
+
+        if (action == MotionEvent.ACTION_DOWN || action == MotionEvent.ACTION_POINTER_DOWN) {
+            int pointerId = event.getPointerId(actionIndex);
+            slidingOwnedPointers.add(pointerId);
+            updateSlidingPointer(pointerId, rawPointerX(event, actionIndex, source), rawPointerY(event, actionIndex, source));
+            return true;
+        }
+        if (action == MotionEvent.ACTION_MOVE) {
+            for (int i = 0; i < event.getPointerCount(); i++) {
+                int pointerId = event.getPointerId(i);
+                if (!slidingOwnedPointers.contains(pointerId)) continue;
+                updateSlidingPointer(pointerId, rawPointerX(event, i, source), rawPointerY(event, i, source));
+            }
+            return true;
+        }
+        if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_POINTER_UP) {
+            slidingOwnedPointers.remove(event.getPointerId(actionIndex));
+            releaseSlidingPointer(event.getPointerId(actionIndex));
+            return true;
+        }
+        if (action == MotionEvent.ACTION_CANCEL) {
+            for (int i = 0; i < event.getPointerCount(); i++) {
+                slidingOwnedPointers.remove(event.getPointerId(i));
+                releaseSlidingPointer(event.getPointerId(i));
+            }
+            return true;
+        }
+        return true;
+    }
+
+    private void updateSlidingPointer(int pointerId, float rawX, float rawY) {
+        View target = findSlidingButtonAt(rawX, rawY);
+        View previous = slidingActiveButtons.get(pointerId);
+        if (target == previous) return;
+        if (previous != null) releaseSlidingButtonForPointer(previous);
+        if (target == null) slidingActiveButtons.remove(pointerId);
+        else {
+            slidingActiveButtons.put(pointerId, target);
+            pressSlidingButtonForPointer(target);
+        }
+    }
+
+    private void releaseSlidingPointer(int pointerId) {
+        View previous = slidingActiveButtons.remove(pointerId);
+        if (previous != null) releaseSlidingButtonForPointer(previous);
+    }
+
+    private void pressSlidingButtonForPointer(View button) {
+        int count = slidingButtonPressCounts.containsKey(button) ? slidingButtonPressCounts.get(button) : 0;
+        slidingButtonPressCounts.put(button, count + 1);
+        if (count == 0) pressSlidingButton(button);
+    }
+
+    private void releaseSlidingButtonForPointer(View button) {
+        Integer count = slidingButtonPressCounts.get(button);
+        if (count == null) return;
+        if (count <= 1) {
+            slidingButtonPressCounts.remove(button);
+            releaseSlidingButton(button);
+        } else {
+            slidingButtonPressCounts.put(button, count - 1);
+        }
+    }
+
+    private View findSlidingButtonAt(float rawX, float rawY) {
+        int[] ids = { R.id.buttonA, R.id.buttonB, R.id.buttonX, R.id.buttonY,
+                R.id.buttonLB, R.id.buttonRB, R.id.buttonZL, R.id.buttonZR, R.id.buttonStart, R.id.buttonBack,
+                R.id.buttonDpadUp, R.id.buttonDpadDown, R.id.buttonDpadLeft, R.id.buttonDpadRight,
+                R.id.buttonCRightUp, R.id.buttonCRightDown, R.id.buttonCRightLeft, R.id.buttonCRightRight };
+        if (buttonGroup != null && buttonGroup.getVisibility() != View.VISIBLE) return null;
+        for (int i = ids.length - 1; i >= 0; i--) {
+            View candidate = overlayView.findViewById(ids[i]);
+            if (candidate == null || candidate.getVisibility() != View.VISIBLE || candidate.getAlpha() <= 0.01f) continue;
+            Rect bounds = new Rect();
+            if (candidate.getGlobalVisibleRect(bounds) && bounds.contains((int) rawX, (int) rawY)) return candidate;
+        }
+        return null;
+    }
+
+    // Botón/eje SDL que corresponde a cada control. -100 = sin botón SDL.
+    private int sdlButtonFor(int id) {
+        if (id == R.id.buttonA) return ControllerButtons.BUTTON_A;
+        if (id == R.id.buttonB) return ControllerButtons.BUTTON_B;
+        if (id == R.id.buttonX) return ControllerButtons.BUTTON_X;
+        if (id == R.id.buttonY) return ControllerButtons.BUTTON_Y;
+        if (id == R.id.buttonLB) return ControllerButtons.BUTTON_LB;
+        if (id == R.id.buttonRB) return ControllerButtons.BUTTON_RB;
+        if (id == R.id.buttonZL) return ControllerButtons.AXIS_LT;
+        if (id == R.id.buttonZR) return ControllerButtons.AXIS_RT;
+        if (id == R.id.buttonStart) return ControllerButtons.BUTTON_START;
+        if (id == R.id.buttonDpadUp) return ControllerButtons.BUTTON_DPAD_UP;
+        if (id == R.id.buttonDpadDown) return ControllerButtons.BUTTON_DPAD_DOWN;
+        if (id == R.id.buttonDpadLeft) return ControllerButtons.BUTTON_DPAD_LEFT;
+        if (id == R.id.buttonDpadRight) return ControllerButtons.BUTTON_DPAD_RIGHT;
+        return -100;
+    }
+
+    private void setSlidingVisualPressed(View v, boolean pressed) {
+        if (v instanceof Button) setTouchButtonPressed((Button) v, pressed);
+        else v.setPressed(pressed);
+    }
+
+    private void pressSlidingButton(View v) {
+        if (v == null) return;
+        int id = v.getId();
+        setSlidingVisualPressed(v, true);
+        int b = sdlButtonFor(id);
+        if (b != -100) sdlButtonDown(b);
+        else if (id == R.id.buttonBack) nativeGamepadBackPressed();
+        else if (id == R.id.buttonCRightUp) setAxis(ControllerButtons.AXIS_RY, (short) -Short.MAX_VALUE);
+        else if (id == R.id.buttonCRightDown) setAxis(ControllerButtons.AXIS_RY, (short) Short.MAX_VALUE);
+        else if (id == R.id.buttonCRightLeft) setAxis(ControllerButtons.AXIS_RX, (short) -Short.MAX_VALUE);
+        else if (id == R.id.buttonCRightRight) setAxis(ControllerButtons.AXIS_RX, (short) Short.MAX_VALUE);
+    }
+
+    private void releaseSlidingButton(View v) {
+        if (v == null) return;
+        int id = v.getId();
+        setSlidingVisualPressed(v, false);
+        int b = sdlButtonFor(id);
+        if (b != -100) sdlButtonUp(b);
+        else if (id == R.id.buttonCRightUp || id == R.id.buttonCRightDown) setAxis(ControllerButtons.AXIS_RY, (short) 0);
+        else if (id == R.id.buttonCRightLeft || id == R.id.buttonCRightRight) setAxis(ControllerButtons.AXIS_RX, (short) 0);
+    }
+
+    // Instala (o reinstala, al salir del editor) el mismo gestor de deslizamiento en todos los botones.
+    private void installButtonTouchListeners() {
+        int[] ids = { R.id.buttonA, R.id.buttonB, R.id.buttonX, R.id.buttonY,
+                R.id.buttonLB, R.id.buttonRB, R.id.buttonZL, R.id.buttonZR, R.id.buttonStart, R.id.buttonBack,
+                R.id.buttonDpadUp, R.id.buttonDpadDown, R.id.buttonDpadLeft, R.id.buttonDpadRight,
+                R.id.buttonCRightUp, R.id.buttonCRightDown, R.id.buttonCRightLeft, R.id.buttonCRightRight };
+        for (int id : ids) {
+            View v = overlayView.findViewById(id);
+            if (v != null) v.setOnTouchListener((view, event) -> handleSlidingButtonTouch(view, event));
+        }
+        if (buttonToggle != null) {
+            buttonToggle.setOnTouchListener(null);
+            buttonToggle.setPressed(false);
+        }
     }
 
     boolean TouchAreaEnabled = true;
@@ -1555,6 +1786,15 @@ public class MainActivity extends SDLActivity{
             applyTouchLeftStickMode();
         });
         touchArea.setOnTouchListener((view, event) -> {
+            handleLeftAreaTouch(view, event, maxRadius);
+            // Los dedos que caen fuera del joystick deslizan sobre los botones, como en Mupen64Plus-AE.
+            routeEmptyAreaTouch(view, event, leftStickPointerId);
+            return true;
+        });
+    }
+
+    private boolean handleLeftAreaTouch(View view, MotionEvent event, float maxRadius) {
+        {
             switch (event.getActionMasked()) {
                 case MotionEvent.ACTION_DOWN:
                 case MotionEvent.ACTION_POINTER_DOWN: {
@@ -1604,7 +1844,7 @@ public class MainActivity extends SDLActivity{
                 default:
                     return leftStickPointerId != MotionEvent.INVALID_POINTER_ID;
             }
-        });
+        }
     }
 
 
@@ -1746,12 +1986,21 @@ public class MainActivity extends SDLActivity{
                             rightStickStartX = event.getX(pointerIndex);
                             rightStickStartY = event.getY(pointerIndex);
                         }
-                        return true;
+                        break;
                     }
 
                     case MotionEvent.ACTION_MOVE: {
                         int pointerIndex = event.findPointerIndex(rightStickPointerId);
                         if (pointerIndex >= 0) {
+                            // Si el dedo de la cámara está sobre un botón, el botón manda y la cámara
+                            // se detiene; al salir del botón la cámara retoma desde ese punto.
+                            if (slidingActiveButtons.containsKey(rightStickPointerId)) {
+                                setAxis(ControllerButtons.AXIS_RX, (short) 0);
+                                setAxis(ControllerButtons.AXIS_RY, (short) 0);
+                                rightStickStartX = event.getX(pointerIndex);
+                                rightStickStartY = event.getY(pointerIndex);
+                                break;
+                            }
                             // Displacement from the initial contact behaves like a
                             // physical stick held away from centre until released.
                             float deltaX = event.getX(pointerIndex) - rightStickStartX;
@@ -1765,14 +2014,12 @@ public class MainActivity extends SDLActivity{
                             }
 
                             // Feed the virtual controller's real right-stick axes.
-                            // This gives touch the exact same camera mapping, dead
-                            // zone, sensitivity, and inversion path as hardware.
                             setAxis(ControllerButtons.AXIS_RX,
                                     (short) (deltaX / maxRadius * Short.MAX_VALUE));
                             setAxis(ControllerButtons.AXIS_RY,
                                     (short) (deltaY / maxRadius * Short.MAX_VALUE));
                         }
-                        return true;
+                        break;
                     }
 
                     case MotionEvent.ACTION_POINTER_UP:
@@ -1780,13 +2027,17 @@ public class MainActivity extends SDLActivity{
                         if (event.getPointerId(event.getActionIndex()) == rightStickPointerId) {
                             resetRightTouch();
                         }
-                        return true;
+                        break;
                     case MotionEvent.ACTION_CANCEL:
                         resetRightTouch();
-                        return true;
+                        break;
                     default:
-                        return true;
+                        break;
                 }
+
+                // Igual que Mupen64Plus-AE: cada dedo se prueba contra todos los botones.
+                routeEmptyAreaTouch(v, event, -1);
+                return true;
             }
         });
     }
