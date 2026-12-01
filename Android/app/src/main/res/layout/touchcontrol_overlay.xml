@@ -313,6 +313,27 @@
         app:layout_constraintEnd_toEndOf="parent"
         app:layout_constraintStart_toStartOf="parent"
         android:textColor="#25FFFFFF"/>
+
+    <!-- Compact editor shortcut: small and unobtrusive during gameplay. -->
+    <Button
+        android:id="@+id/buttonEditControls"
+        android:layout_width="34dp"
+        android:layout_height="34dp"
+        android:layout_marginEnd="8dp"
+        android:layout_marginTop="8dp"
+        android:background="@drawable/ic_button"
+        android:backgroundTint="#99313B46"
+        android:text="✎"
+        android:textAllCaps="false"
+        android:textColor="#FFFFFFFF"
+        android:textSize="17sp"
+        android:minWidth="0dp"
+        android:minHeight="0dp"
+        android:padding="0dp"
+        android:contentDescription="Editar controles"
+        app:layout_constraintTop_toTopOf="parent"
+        app:layout_constraintEnd_toEndOf="parent" />
+
 </androidx.constraintlayout.widget.ConstraintLayout>
 
     <!-- Toggle Button -->
