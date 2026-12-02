@@ -32,6 +32,11 @@ import android.content.pm.PackageManager;
 import androidx.core.app.ActivityCompat;
 import androidx.core.content.ContextCompat;
 import android.os.Build;
+import android.view.Surface;
+import android.hardware.SensorManager;
+import android.hardware.SensorEventListener;
+import android.hardware.SensorEvent;
+import android.hardware.Sensor;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Set;
@@ -131,6 +136,7 @@ public class MainActivity extends SDLActivity{
     protected void onResume() {
         super.onResume();
         applyImmersiveFullscreen();
+        startPhoneGyro();
         // Si el permiso de almacenamiento llegó después de onCreate, carga ahora el archivo de controles.
         if (!touchLayoutFileLoaded && overlayView != null && buttonGroup != null && hasStoragePermission()) {
             if (importTouchLayoutFromFile()) restoreTouchLayout();
@@ -962,6 +968,57 @@ public class MainActivity extends SDLActivity{
         return Environment.MEDIA_MOUNTED.equals(state);
     }
 
+
+    // Giroscopio del teléfono -> puente nativo para apuntar en primera persona.
+    private native void nativeSetPhoneGyro(float pitch, float yaw);
+    private SensorManager phoneSensorManager;
+    private Sensor phoneGyroSensor;
+    private final SensorEventListener phoneGyroListener = new SensorEventListener() {
+        @Override
+        public void onSensorChanged(SensorEvent e) {
+            // Reorienta la velocidad angular del dispositivo a los ejes de la pantalla.
+            float x = e.values[0], y = e.values[1];
+            float pitch, yaw; // pitch: eje horizontal de la pantalla, yaw: eje vertical
+            int rotation = getWindowManager().getDefaultDisplay().getRotation();
+            switch (rotation) {
+                case Surface.ROTATION_90:  pitch = y;  yaw = -x; break;
+                case Surface.ROTATION_270: pitch = -y; yaw = x;  break;
+                case Surface.ROTATION_180: pitch = -x; yaw = -y; break;
+                default:                   pitch = x;  yaw = y;  break;
+            }
+            try {
+                nativeSetPhoneGyro(pitch, yaw);
+            } catch (UnsatisfiedLinkError ignored) {
+            }
+        }
+        @Override public void onAccuracyChanged(Sensor sensor, int accuracy) {}
+    };
+
+    private void startPhoneGyro() {
+        try {
+            if (phoneSensorManager == null) phoneSensorManager = (SensorManager) getSystemService(SENSOR_SERVICE);
+            if (phoneSensorManager == null) return;
+            if (phoneGyroSensor == null) phoneGyroSensor = phoneSensorManager.getDefaultSensor(Sensor.TYPE_GYROSCOPE);
+            if (phoneGyroSensor != null) {
+                phoneSensorManager.registerListener(phoneGyroListener, phoneGyroSensor, SensorManager.SENSOR_DELAY_GAME);
+            }
+        } catch (Exception ignored) {
+        }
+    }
+
+    private void stopPhoneGyro() {
+        try {
+            if (phoneSensorManager != null) phoneSensorManager.unregisterListener(phoneGyroListener);
+            nativeSetPhoneGyro(0.0f, 0.0f);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    @Override
+    protected void onPause() {
+        stopPhoneGyro();
+        super.onPause();
+    }
 
     public native void attachController();
     public native void detachController();
@@ -2078,4 +2135,4 @@ public class MainActivity extends SDLActivity{
         });
     }
 
-}
+    }
