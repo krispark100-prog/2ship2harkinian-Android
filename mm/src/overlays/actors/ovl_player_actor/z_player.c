@@ -5,6 +5,11 @@
  */
 
 #include "global.h"
+
+#ifdef __ANDROID__
+extern float Ship_Android_GetPhoneGyroPitch(void);
+extern float Ship_Android_GetPhoneGyroYaw(void);
+#endif
 #include "z64horse.h"
 #include "z64malloc.h"
 #include "z64quake.h"
@@ -13534,6 +13539,18 @@ s32 Ship_HandleFirstPersonAiming(PlayState* play, Player* this, s32 arg2) {
     if (CVarGetInteger("gEnhancements.Camera.FirstPerson.GyroEnabled", 0)) {
         gyroX = sPlayerControlInput->cur.gyro_y * 720; // -40 to 40, avg -4 to 4
         gyroY = sPlayerControlInput->cur.gyro_x * 720; // -20 to 20, avg -2 to 2
+#ifdef __ANDROID__
+        // Respaldo: si el motor no entrega gyro, usa el sensor del teléfono (rad/s).
+        // 0.72 * 720 ~ 1 rad/s de giro => ~521 unidades por tick de 20 Hz, es decir giro 1:1 con el teléfono.
+        if (fabsf(gyroX) < 0.001f && fabsf(gyroY) < 0.001f) {
+            float phoneYaw = Ship_Android_GetPhoneGyroYaw();
+            float phonePitch = Ship_Android_GetPhoneGyroPitch();
+            if (fabsf(phoneYaw) < 0.03f) phoneYaw = 0.0f;     // zona muerta contra el ruido del sensor
+            if (fabsf(phonePitch) < 0.03f) phonePitch = 0.0f;
+            gyroX = phoneYaw * 720.0f * 0.72f;
+            gyroY = -phonePitch * 720.0f * 0.72f;
+        }
+#endif
 
         gyroX *= GameInteractor_InvertControl(GI_INVERT_FIRST_PERSON_GYRO_X);
         gyroY *= -GameInteractor_InvertControl(GI_INVERT_FIRST_PERSON_GYRO_Y);
