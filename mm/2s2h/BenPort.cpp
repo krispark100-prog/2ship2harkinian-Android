@@ -2384,3 +2384,28 @@ extern "C" bool Ship_HandleConsoleCrashAsReset() {
 
     return true;
 }
+
+#ifdef __ANDROID__
+// ---- Giroscopio del teléfono -> apuntado en primera persona --------------------------------
+// MainActivity lee el sensor TYPE_GYROSCOPE y llama a este método JNI con la velocidad angular
+// (rad/s) ya reorientada al sistema de ejes de la pantalla. z_player.c la usa como respaldo
+// cuando el motor (libultraship) no entrega datos de gyro propios.
+#include <jni.h>
+#include <atomic>
+static std::atomic<float> sPhoneGyroPitch{ 0.0f }; // giro alrededor del eje horizontal de la pantalla
+static std::atomic<float> sPhoneGyroYaw{ 0.0f };   // giro alrededor del eje vertical de la pantalla
+
+extern "C" JNIEXPORT void JNICALL Java_com_twoshipfork_mm_MainActivity_nativeSetPhoneGyro(JNIEnv* env, jobject obj,
+                                                                                         jfloat pitch, jfloat yaw) {
+    sPhoneGyroPitch.store(pitch, std::memory_order_relaxed);
+    sPhoneGyroYaw.store(yaw, std::memory_order_relaxed);
+}
+
+extern "C" float Ship_Android_GetPhoneGyroPitch(void) {
+    return sPhoneGyroPitch.load(std::memory_order_relaxed);
+}
+
+extern "C" float Ship_Android_GetPhoneGyroYaw(void) {
+    return sPhoneGyroYaw.load(std::memory_order_relaxed);
+}
+#endif
