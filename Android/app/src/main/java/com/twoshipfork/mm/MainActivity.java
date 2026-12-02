@@ -1054,6 +1054,7 @@ public class MainActivity extends SDLActivity{
         installButtonTouchListeners();
 
         setupFloatingJoystick(leftScreenArea);
+        setupJoystick(leftJoystick, leftJoystickKnob, true);
         setupLookAround(rightScreenArea);
 
         setupToggleButton(buttonToggle,buttonGroup);
@@ -1124,8 +1125,20 @@ public class MainActivity extends SDLActivity{
         editControlsButton.setContentDescription(enabled ? "Guardar controles" : "Editar controles");
         if (enabled) {
             // Suelta cualquier dedo/botón activo y oculta las zonas de joystick y cámara.
-            resetLeftStick();
+            // No usar resetLeftStick(): oculta el joystick (INVISIBLE) y entonces no se podría editar.
+            leftStickPointerId = MotionEvent.INVALID_POINTER_ID;
+            setAxis(ControllerButtons.AXIS_LX, (short) 0);
+            setAxis(ControllerButtons.AXIS_LY, (short) 0);
             resetRightTouch();
+            if (leftJoystick != null) {
+                leftJoystick.setVisibility(View.VISIBLE);
+                leftJoystick.setEnabled(true);
+                if (leftJoystickKnob != null) {
+                    leftJoystickKnob.setVisibility(View.VISIBLE);
+                    leftJoystickKnob.setX(leftJoystick.getWidth() / 2.0f - leftJoystickKnob.getWidth() / 2.0f);
+                    leftJoystickKnob.setY(leftJoystick.getHeight() / 2.0f - leftJoystickKnob.getHeight() / 2.0f);
+                }
+            }
             for (Integer id : new ArrayList<>(slidingActiveButtons.keySet())) releaseSlidingPointer(id);
             slidingOwnedPointers.clear();
             if (touchLeftArea != null) touchLeftArea.setVisibility(View.GONE);
@@ -1135,7 +1148,7 @@ public class MainActivity extends SDLActivity{
         } else {
             for (View c : editableControls) saveTouchControls(c);
             installButtonTouchListeners();
-            if (leftJoystick != null) leftJoystick.setOnTouchListener(null);
+            if (leftJoystick != null) setupJoystick(leftJoystick, leftJoystickKnob, true);
             if (touchLeftArea != null) touchLeftArea.setVisibility(View.VISIBLE);
             if (touchRightArea != null) touchRightArea.setVisibility(View.VISIBLE);
             ensureFixedJoystickVisible();
@@ -1780,73 +1793,21 @@ public class MainActivity extends SDLActivity{
                 && y >= location[1] && y <= location[1] + h;
     }
 
+    // Zona izquierda vacía: ya NO mueve el stick. El stick es fijo (como en Ocarina) y se controla
+    // sólo tocando el propio stick. Esta zona únicamente permite deslizar el dedo sobre los botones.
     private void setupFloatingJoystick(FrameLayout touchArea) {
-        final float maxRadius = dpToPixels(51);
-        leftJoystick.post(() -> {
-            applyTouchLeftStickMode();
-        });
+        leftJoystick.post(() -> applyTouchLeftStickMode());
+        // La zona va al fondo para que el stick y los botones reciban los toques primero.
+        ViewGroup parent = (ViewGroup) touchArea.getParent();
+        if (parent != null) {
+            parent.removeView(touchArea);
+            parent.addView(touchArea, 0);
+        }
         touchArea.setOnTouchListener((view, event) -> {
-            handleLeftAreaTouch(view, event, maxRadius);
-            // Los dedos que caen fuera del joystick deslizan sobre los botones, como en Mupen64Plus-AE.
-            routeEmptyAreaTouch(view, event, leftStickPointerId);
+            routeEmptyAreaTouch(view, event, -1);
             return true;
         });
     }
-
-    private boolean handleLeftAreaTouch(View view, MotionEvent event, float maxRadius) {
-        {
-            switch (event.getActionMasked()) {
-                case MotionEvent.ACTION_DOWN:
-                case MotionEvent.ACTION_POINTER_DOWN: {
-                    int index = event.getActionIndex();
-                    if (leftStickPointerId != MotionEvent.INVALID_POINTER_ID) return true;
-                    // The fixed stick responds ONLY when the finger starts inside
-                    // the visible joystick base. The rest of the left screen is not
-                    // a joystick touch zone.
-                    if (!isTouchInsideFixedJoystick(event, index)) return false;
-
-                    leftStickPointerId = event.getPointerId(index);
-                    int[] areaLoc = new int[2];
-                    int[] stickLoc = new int[2];
-                    view.getLocationOnScreen(areaLoc);
-                    leftJoystick.getLocationOnScreen(stickLoc);
-                    leftStickStartX = stickLoc[0] - areaLoc[0] + leftJoystick.getWidth() * leftJoystick.getScaleX() / 2.0f;
-                    leftStickStartY = stickLoc[1] - areaLoc[1] + leftJoystick.getHeight() * leftJoystick.getScaleY() / 2.0f;
-
-                    leftJoystickKnob.setX(leftJoystick.getWidth() / 2.0f - leftJoystickKnob.getWidth() / 2.0f);
-                    leftJoystickKnob.setY(leftJoystick.getHeight() / 2.0f - leftJoystickKnob.getHeight() / 2.0f);
-                    leftJoystick.setVisibility(View.VISIBLE);
-                    updateLeftJoystickFromTouch(event.getX(index), event.getY(index), maxRadius);
-                    return true;
-                }
-                case MotionEvent.ACTION_MOVE: {
-                    int index = event.findPointerIndex(leftStickPointerId);
-                    if (index >= 0) {
-                        updateLeftJoystickFromTouch(event.getX(index), event.getY(index), maxRadius);
-                        return true;
-                    }
-                    return false;
-                }
-                case MotionEvent.ACTION_POINTER_UP:
-                case MotionEvent.ACTION_UP:
-                case MotionEvent.ACTION_CANCEL:
-                    if (leftStickPointerId == MotionEvent.INVALID_POINTER_ID) return false;
-                    if (event.getActionMasked() == MotionEvent.ACTION_CANCEL ||
-                            event.getPointerId(event.getActionIndex()) == leftStickPointerId) {
-                        leftStickPointerId = MotionEvent.INVALID_POINTER_ID;
-                        setAxis(ControllerButtons.AXIS_LX, (short) 0);
-                        setAxis(ControllerButtons.AXIS_LY, (short) 0);
-                        leftJoystickKnob.setX(leftJoystick.getWidth() / 2.0f - leftJoystickKnob.getWidth() / 2.0f);
-                        leftJoystickKnob.setY(leftJoystick.getHeight() / 2.0f - leftJoystickKnob.getHeight() / 2.0f);
-                        leftJoystick.setVisibility(View.VISIBLE);
-                    }
-                    return true;
-                default:
-                    return leftStickPointerId != MotionEvent.INVALID_POINTER_ID;
-            }
-        }
-    }
-
 
     private void updateLeftJoystickFromTouch(float touchX, float touchY, float maxRadius) {
         // maxRadius is in unscaled px; the stick may be resized in the editor.
@@ -2052,64 +2013,69 @@ public class MainActivity extends SDLActivity{
 
 
 
-    // Function to set joystick movement with reset to center when not touched
+    // Stick fijo (igual que Ocarina of Time): al tocar cualquier punto del stick, Link va directamente
+    // hacia esa posición sin tener que empezar en el centro; al soltar vuelve al centro.
     private void setupJoystick(FrameLayout joystickLayout, ImageView joystickKnob, boolean isLeft) {
         joystickLayout.post(() -> {
-            // Calculate the joystick center once, before any events
             final float joystickCenterX = joystickLayout.getWidth() / 2f;
             final float joystickCenterY = joystickLayout.getHeight() / 2f;
 
             joystickLayout.setOnTouchListener(new View.OnTouchListener() {
+                private int activePointerId = MotionEvent.INVALID_POINTER_ID;
+
+                private void resetJoystick() {
+                    joystickKnob.setX(joystickCenterX - joystickKnob.getWidth() / 2f);
+                    joystickKnob.setY(joystickCenterY - joystickKnob.getHeight() / 2f);
+                    setAxis(isLeft ? ControllerButtons.AXIS_LX : ControllerButtons.AXIS_RX, (short) 0);
+                    setAxis(isLeft ? ControllerButtons.AXIS_LY : ControllerButtons.AXIS_RY, (short) 0);
+                    activePointerId = MotionEvent.INVALID_POINTER_ID;
+                }
+
+                private void updateJoystick(MotionEvent event, int pointerIndex) {
+                    float deltaX = event.getX(pointerIndex) - joystickCenterX;
+                    float deltaY = event.getY(pointerIndex) - joystickCenterY;
+                    float maxRadius = Math.max(1f, joystickLayout.getWidth() / 2f - joystickKnob.getWidth() / 2f);
+                    float distance = (float) Math.sqrt(deltaX * deltaX + deltaY * deltaY);
+                    if (distance > maxRadius) {
+                        float scale = maxRadius / distance;
+                        deltaX *= scale;
+                        deltaY *= scale;
+                    }
+                    joystickKnob.setX(joystickCenterX + deltaX - joystickKnob.getWidth() / 2f);
+                    joystickKnob.setY(joystickCenterY + deltaY - joystickKnob.getHeight() / 2f);
+                    setAxis(isLeft ? ControllerButtons.AXIS_LX : ControllerButtons.AXIS_RX,
+                            (short) (deltaX / maxRadius * Short.MAX_VALUE));
+                    setAxis(isLeft ? ControllerButtons.AXIS_LY : ControllerButtons.AXIS_RY,
+                            (short) (deltaY / maxRadius * Short.MAX_VALUE));
+                }
+
                 @Override
                 public boolean onTouch(View v, MotionEvent event) {
-                    switch (event.getAction()) {
-                        case MotionEvent.ACTION_DOWN:
-                        case MotionEvent.ACTION_MOVE:
-                            // Calculate the joystick movement and move the knob
-                            float deltaX = event.getX() - joystickCenterX;
-                            float deltaY = event.getY() - joystickCenterY;
-
-                            // Clamp the joystick movement to prevent it from going outside the area
-                            float maxRadius = joystickLayout.getWidth() / 2f - joystickKnob.getWidth() / 2f;
-                            float distance = (float) Math.sqrt(deltaX * deltaX + deltaY * deltaY);
-                            if (distance > maxRadius) {
-                                float scale = maxRadius / distance;
-                                deltaX *= scale;
-                                deltaY *= scale;
-                            }
-
-                            joystickKnob.setX(joystickCenterX + deltaX - joystickKnob.getWidth() / 2f);
-                            joystickKnob.setY(joystickCenterY + deltaY - joystickKnob.getHeight() / 2f);
-
-                            // Send joystick values to native C code
-                            short x = (short) (deltaX / maxRadius * Short.MAX_VALUE);
-                            short y = (short) (deltaY / maxRadius * Short.MAX_VALUE);
-
-                            // Send X-axis and Y-axis values
-                            setAxis(isLeft ? ControllerButtons.AXIS_LX : ControllerButtons.AXIS_RX, x); // X-axis
-                            setAxis(isLeft ? ControllerButtons.AXIS_LY : ControllerButtons.AXIS_RY, y); // Y-axis
-                            break;
-
-                        case MotionEvent.ACTION_UP:
-                        case MotionEvent.ACTION_CANCEL:
-                            // Reset joystick knob to the center position (ensure it's placed correctly)
-                            joystickKnob.setX(joystickCenterX - joystickKnob.getWidth() / 2f);
-                            joystickKnob.setY(joystickCenterY - joystickKnob.getHeight() / 2f);
-
-                            // Reset joystick values to 0 when released or canceled
-                            setAxis(isLeft ? ControllerButtons.AXIS_LX : ControllerButtons.AXIS_RX, (short) 0); // X-axis
-                            setAxis(isLeft ? ControllerButtons.AXIS_LY : ControllerButtons.AXIS_RY, (short) 0); // Y-axis
-                            break;
+                    // Mantiene el flujo del dedo del stick independiente de los botones.
+                    if (v.getParent() instanceof ViewGroup) {
+                        ((ViewGroup) v.getParent()).requestDisallowInterceptTouchEvent(true);
+                    }
+                    int action = event.getActionMasked();
+                    int index = event.getActionIndex();
+                    if (action == MotionEvent.ACTION_DOWN || action == MotionEvent.ACTION_POINTER_DOWN) {
+                        if (activePointerId == MotionEvent.INVALID_POINTER_ID) {
+                            activePointerId = event.getPointerId(index);
+                            updateJoystick(event, index);
+                        }
+                    } else if (action == MotionEvent.ACTION_MOVE) {
+                        if (activePointerId != MotionEvent.INVALID_POINTER_ID) {
+                            int pointerIndex = event.findPointerIndex(activePointerId);
+                            if (pointerIndex >= 0) updateJoystick(event, pointerIndex);
+                        }
+                    } else if (action == MotionEvent.ACTION_POINTER_UP || action == MotionEvent.ACTION_UP) {
+                        if (event.getPointerId(index) == activePointerId) resetJoystick();
+                    } else if (action == MotionEvent.ACTION_CANCEL) {
+                        resetJoystick();
                     }
                     return true;
                 }
             });
         });
-
-
-
-}
-
-
+    }
 
 }
